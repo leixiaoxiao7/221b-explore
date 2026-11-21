@@ -1,0 +1,25 @@
+{
+  "folders": [
+    {
+      "name": "221b-explore (workspace)",
+      "path": "."
+    },
+    {
+      "name": "221b-go",
+      "path": "221b-go"
+    },
+    {
+      "name": "221b-web",
+      "path": "221b-web"
+    },
+    {
+      "name": "221b-ai-agent",
+      "path": "221b-ai-agent"
+    }
+  ],
+  "settings": {
+    "git.autoRepositoryDetection": "subFolders",
+    "git.openRepositoryInParentFolders": "never",
+    "git.repositoryScanMaxDepth": 3
+  }
+}

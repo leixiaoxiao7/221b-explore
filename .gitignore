@@ -34,7 +34,8 @@ docker-compose.override.yaml
 .env.local
 
 # ============ IDE ============
-.vscode/
+.vscode/*
+!.vscode/settings.json
 .idea/
 *.swp
 *.swo
