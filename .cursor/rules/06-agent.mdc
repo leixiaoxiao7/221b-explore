@@ -1,0 +1,24 @@
+---
+description: 221b-ai-agent 当前只是 /health 和 /query 回显
+globs: 221b-ai-agent/**/*
+alwaysApply: false
+---
+
+# 221b-ai-agent
+
+`agent.py` 已有的路由只有：
+
+- `GET /health` → `{"status":"ok"}`
+- `POST /query`，body `{"text":...}` → `{"result":"Received: ..."}`
+
+`requirements.txt` 里的 `langgraph`、`langchain`、`anthropic`、`mcp` 没有进请求路径。用户没点名 M7 时，不要接进 `/query`，也不要加 MCP client、`/runs` 或 Checkpointer。
+
+`.env.example` 只有 `ANTHROPIC_API_KEY`、`BACKEND_URL`、`LOG_LEVEL`。根 README 的 `MCP_URL` 不是本仓库配置。
+
+测试用 FastAPI `TestClient`，不启动 Go，不连 Docker，不读真实 API key。
+
+```bash
+cd 221b-ai-agent && .venv/bin/pytest
+```
+
+`make agent` 使用 `.venv` 里的 uvicorn，端口 `7000`。没有虚拟环境时只跑 `make setup-agent`。

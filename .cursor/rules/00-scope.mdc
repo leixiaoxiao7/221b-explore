@@ -1,0 +1,16 @@
+---
+description: 221b-explore 是四个仓库的本地工作区，按代码而不是根 README 的目标架构开发
+alwaysApply: true
+---
+
+# 范围
+
+本目录是四个 Git 仓库放在一起的工作区，用来平行改和测 Go、Vue、Python，以及根目录的 Makefile / compose / docs。它不是一个 Go module。
+
+冲突时以当前代码为准。`221b-go/` 内再以 `221b-go/.cursor/rules`、`221b-go/.claude/context` 和 `221b-go/opus-5.5-complete.md` §5 为准。根 `README.md` 里的 LangGraph、MCP 写库、Checkpointer 落 PostgreSQL 还没接上。
+
+`221b-go` 规则禁止 Python、前端、LangGraph。那只禁止写进 Go 模块。本目录要改 `221b-web` 和 `221b-ai-agent`。
+
+一次只做用户点名的仓库和行为。没点名就停下，不自行开始 M6（Go 接 PG/Neo4j/Redis）或 M7（Agent 接 LangGraph/MCP）。
+
+`.cursor/rules` 与 `.claude/context` 是同一套规则，改一边时改另一边。

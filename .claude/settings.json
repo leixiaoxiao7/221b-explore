@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Bash",
+      "Edit",
+      "Read",
+      "Write",
+      "WebFetch",
+      "Bash(make *)",
+      "Bash(go *)",
+      "Bash(git *)",
+      "Bash(docker *)",
+      "Bash(npm *)"
+    ]
+  },
+  "projectInstructions": [
+    ".claude/context/00-scope.md",
+    ".claude/context/01-repos.md",
+    ".claude/context/02-git.md",
+    ".claude/context/03-contracts.md",
+    ".claude/context/04-go.md",
+    ".claude/context/05-web.md",
+    ".claude/context/06-agent.md",
+    ".claude/context/07-tests.md",
+    ".claude/context/08-pitfalls.md",
+    ".claude/context/09-interview.md"
+  ],
+  "testCommand": "make test"
+}

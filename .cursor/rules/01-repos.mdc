@@ -1,0 +1,27 @@
+---
+description: 221b-explore 四个目录各自的仓库、端口和入口
+alwaysApply: true
+---
+
+# 仓库地图
+
+路径相对于本目录。不存在 `techs/`、`examples/`、`../221b`。
+
+| 路径 | 仓库 | 现在实际有的 |
+|---|---|---|
+| `221b-go/` | `221b-go` | PostgreSQL `221b`（b221-postgres:5432，RLS）。HTTP `:8000`，gRPC `:9000`，Agent 门 `:8100`。GetGraph 优先 Neo4j（b221-neo4j），回落 PG |
+| `221b-web/` | `221b-web` | Vite + Vue 3，`:5173`，只调 Go HTTP |
+| `221b-ai-agent/` | `221b-ai-agent` | FastAPI `:7000`，`GET /health` 和 `POST /query` 回显 |
+| Makefile、compose、docs、infra、scripts、deploy | `221b-explore` | 聚合脚本。`deploy/docker-compose.yaml` 是运行栈，数据库被 Go 使用 |
+
+Go 规范在 `221b-go/opus-5.5-complete.md` 和 `221b-go/.cursor/rules`。那些规则把根写成 `221b-go/`，这里要加前缀。不要用 `221b-go/opus-5.5.md` 或 `221b-go/开发计划.md`。
+
+```bash
+make start-business  # 起 PG :5432、Neo4j、Redis（demo 栈）
+make seed-data       # 注入富数据（含 Neo4j 同步）
+make test-agent      # 221b-ai-agent
+cd 221b-go && go test -race -count=1 ./...   # Go 门禁
+cd 221b-web && npm run build                 # 白板构建
+```
+
+四个文件夹一起看时用 `221b-explore.code-workspace`。

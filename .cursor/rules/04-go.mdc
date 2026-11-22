@@ -1,0 +1,16 @@
+---
+description: 从 221b-explore 改 221b-go 时仍遵守子目录的冻结契约
+globs: 221b-go/**/*
+alwaysApply: false
+---
+
+# 221b-go
+
+子目录规则把工作区根写成 `221b-go/`。从本目录看，那些相对路径都要加 `221b-go/` 前缀。细节以 `221b-go/.cursor/rules` 为准。
+
+- 模块 `github.com/yourname/b221`。入口 `221b-go/cmd/b221`。不用 wire。`b221` 不是笔误。
+- 依赖只有 `server → service 或 mcphandler → biz ← data`。`biz` 不 import `api/b221`、`internal/server`、`internal/data`、Kratos transport。只有 `biz/adler` 改案件状态。
+- 用户没点名 M6 时，不加 pgx、Neo4j driver、Redis client、Ent、MySQL、wire，也不在 Go 里加 LLM client。
+- proto 只保留 `221b-go/api/b221/v1/investigation.proto`。不拆文件，不改字段号、消息名、RPC 名。不手改 `*.pb.go`。改 proto 后在 `221b-go` 跑 `make api`。
+- 测试名与 `221b-go/opus-5.5-complete.md`「文件二」一致。数据只用 `221b-go/testdata/scenario_mule.json`。时间用 `FixedClock`，ID 用 `SeqIDGen`。
+- 门禁：`cd 221b-go && go test -race -count=1 ./...`。`internal/biz/...` 覆盖率不低于 80%。

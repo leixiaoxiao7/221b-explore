@@ -45,10 +45,12 @@ services:
     networks:
       - b221-network
 
+  # Demo middleware: DB 0 is the Business cache, DB 1 is the Agent cache.
+  # Kafka and RabbitMQ are not part of this demo stack.
   redis:
     image: redis:7-alpine
     container_name: b221-redis
-    command: redis-server --appendonly yes
+    command: redis-server --appendonly yes --databases 16
     ports:
       - "6379:6379"
     volumes:
@@ -61,7 +63,10 @@ services:
     networks:
       - b221-network
 
+  # Production alert stream. The demo receives alerts over HTTP, so this stays off
+  # unless started with: docker compose --profile kafka up -d redpanda
   redpanda:
+    profiles: ["kafka"]
     image: docker.redpanda.com/redpandadata/redpanda:latest
     container_name: b221-redpanda
     command:

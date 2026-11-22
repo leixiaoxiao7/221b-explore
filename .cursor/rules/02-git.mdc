@@ -1,0 +1,23 @@
+---
+description: 四个 Git origin，改动提交进拥有该文件的仓库
+alwaysApply: true
+---
+
+# Git
+
+根 `.gitignore` 忽略三个代码目录。只打开本文件夹时，Source Control 跟踪的是 `221b-explore`。
+
+| 目录 | `origin` |
+|---|---|
+| 本目录 | `git@github.com:leixiaoxiao7/221b-explore.git` |
+| `221b-go/` | `git@github.com:leixiaoxiao7/221b-go.git` |
+| `221b-web/` | `git@github.com:leixiaoxiao7/221b-web.git` |
+| `221b-ai-agent/` | `git@github.com:leixiaoxiao7/221b-ai-agent.git` |
+
+- 改 `221b-go/**`、`221b-web/**`、`221b-ai-agent/**` 时，进那个子目录再 commit。
+- Makefile、compose、docs、infra、scripts、`.cursor`、`.claude` 留在本仓库。
+- 不要把三个代码目录 `git add` 进父仓库，也不要在父仓库 Sync 里推子仓库。
+- 核对 remote：`./scripts/ensure-git-remotes.sh`。
+- Commit 信息用 Conventional Commits，范围写 `web`、`agent`、`backend` 或 `docs`。
+- 不提交 `.env`、`node_modules/`、`.venv/`、`dist/`、密钥。`B221_DEV_JWT_SECRET=dev` 只留在本地环境。
+- 用户没有在当条消息里点名 commit、push、rebase、reset 时，不执行这些写操作。

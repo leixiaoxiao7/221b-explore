@@ -1,0 +1,16 @@
+---
+description: 221b-explore 今天已经接上的跨仓库边界
+alwaysApply: true
+---
+
+# 跨仓库契约
+
+按已经接上的线改。缺的连接不要顺手补上。
+
+- 白板只访问 Go HTTP。`VITE_API_BASE` 默认 `http://127.0.0.1:8000`。请求在 `221b-web/src/api.js` 和 `src/sse.js`。不调用 `:8100` 或 `:7000`。
+- 开发登录需要 Go 进程的 `B221_DEV_LOGIN=1`，否则贴 `221b-go/cmd/devtoken` 的 JWT。身份只来自 token。
+- 人物在 `221b-web/src/personas.js`，与注入用户一致：`analyst_david`、`mlro_frank`、`hk_client_alice`、`supervisor_linda` 是 `bank-hk-01`，`analyst_grace` 是 `bank-th-01`；`ingest` 是 API 接入身份（ingestor），不浏览案件。
+- Go 的案件、图、事件在 PostgreSQL `221b`（b221-postgres:5432，RLS 走 `b221_app`）。GetGraph 优先读 Neo4j（b221-neo4j:7687），回落 PG `graph_nodes`/`graph_edges`。金额是 `amount_minor int64` 加 `currency`。
+- `thread_id` 等于 `case_id`。每次 `StartInvestigation` 新生成 `run_id`。
+- Agent 门 `:8100` 和委托 token 在 Go 里。可复现代理是 `221b-go/cmd/agent-sim`。`221b-ai-agent/agent.py` 不调用它们，也不读数据库。
+- 运行栈是 `deploy/docker-compose.yaml`：PG 和 Redis 已接 Go；Neo4j 只服务 GetGraph（`B221_NEO4J_ENABLED=0` 关闭并回落 PG）。根 compose 与 `infra/db/*.sql` 是目标 schema，不是运行栈。
