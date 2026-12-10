@@ -224,6 +224,12 @@ docker-compose restart postgres
 docker-compose restart neo4j
 ```
 
+若 Neo4j 在 Docker Desktop 里显示 **Exited (1)** 且日志含 `Neo4j is already running`，不要用「播放」反复启停同一容器，请强制重建：
+
+```bash
+cd deploy && docker compose up -d --force-recreate neo4j
+```
+
 ### 查看日志
 
 ```bash
