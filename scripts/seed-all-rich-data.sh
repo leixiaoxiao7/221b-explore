@@ -8,6 +8,7 @@ echo ""
 echo "包含："
 echo "  1. Business Database 富数据（30个案件，200+交易）"
 echo "  2. Agent Database 富数据（13个会话，13个任务）"
+echo "  3. SOP/MCP demo（case-hk-012 图 + sop_templates）— 见 seed-sop-demo.sh"
 echo "  3. 为Kafka/RabbitMQ模拟准备数据"
 echo ""
 
@@ -51,6 +52,14 @@ fi
 echo ""
 echo "✅ Agent Database 注入成功"
 echo ""
+
+echo "=========================================="
+echo "步骤 3/3: SOP/MCP demo 补丁"
+echo "=========================================="
+chmod +x scripts/seed-sop-demo.sh
+./scripts/seed-sop-demo.sh || {
+    echo "⚠️  SOP demo 种子未完成（需 Agent PG + 富案件数据）" >&2
+}
 
 # 最终汇总
 echo "=========================================="

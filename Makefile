@@ -1,4 +1,4 @@
-.PHONY: help start-business start-agent start-all stop-all status verify test-agent clean
+.PHONY: help start-business start-agent start-all stop-all status verify test-agent seed-sop-demo agent-demo clean
 
 # 默认显示帮助
 help:
@@ -9,6 +9,7 @@ help:
 	@echo "  make start-agent       启动 Agent Database (PG :5433)"
 	@echo "  make start-all         启动所有数据库"
 	@echo "  make seed-data         注入种子数据（Business DB）"
+	@echo "  make seed-sop-demo     SOP/MCP demo（case-hk-012 图 + Agent sop_templates）"
 	@echo "  make status            查看容器状态"
 	@echo "  make verify            验证数据库"
 	@echo "  make test-agent        测试 Agent 端到端"
@@ -50,6 +51,15 @@ start-all: start-business start-agent
 seed-data:
 	@echo "注入 Business Database 种子数据..."
 	@./scripts/seed-full-data.sh
+
+# SOP 四步 demo：需先 make start-all 且已 ./scripts/seed-rich-data.sh
+seed-sop-demo:
+	@chmod +x ./scripts/seed-sop-demo.sh
+	@./scripts/seed-sop-demo.sh
+
+agent-demo:
+	@chmod +x ./scripts/start-agent-demo.sh
+	@./scripts/start-agent-demo.sh
 
 # 查看容器状态
 status:
