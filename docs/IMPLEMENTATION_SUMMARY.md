@@ -24,7 +24,7 @@ This implementation plan transforms the 221b-AI-Agent from a 22-line FastAPI ske
 - PostgreSQL checkpointing for conversation persistence
 - Mem0-inspired memory system with pgvector
 - Redis caching layer
-- Voice integration (Whisper STT + ElevenLabs TTS)
+- Realtime voice integration (architecture ported from desk-demo: binary PCM frames over WebSocket, turn state machine with barge-in, sentence-split streaming TTS, ordered browser playback, per-turn latency metrics; Whisper STT + ElevenLabs TTS as default providers)
 - Production deployment with Docker + monitoring
 
 ---
@@ -43,7 +43,7 @@ This implementation plan transforms the 221b-AI-Agent from a 22-line FastAPI ske
 | **M6** | SOP Execution Graph | 2-3 days | Medium | Sonnet |
 | **M7** | Memory System | 3-4 days | High | Opus |
 | **M8** | Caching & Optimization | 2-3 days | Medium | Sonnet |
-| **M9** | Voice Integration | 3-4 days | High | Opus |
+| **M9** | Voice Integration (realtime streaming) | 4-5 days | High | Opus |
 | **M10** | Production Deployment | 2-3 days | Medium | Sonnet |
 
 **Total Duration**: 6-8 weeks (single developer) or 2-3 weeks (team)  
@@ -64,7 +64,8 @@ This implementation plan transforms the 221b-AI-Agent from a 22-line FastAPI ske
 │  • MCP HTTP Client → Go Gateway                │
 │  • Memory Service (pgvector)                   │
 │  • Cache Layer (Redis)                         │
-│  • Voice Service (Whisper + ElevenLabs)        │
+│  • Voice Pipeline (realtime WS: ASR/TTS        │
+│    providers, turn runtime, speech output)     │
 └─────────────────────────────────────────────────┘
                     ↓ HTTP
 ┌─────────────────────────────────────────────────┐
@@ -84,6 +85,56 @@ This implementation plan transforms the 221b-AI-Agent from a 22-line FastAPI ske
 - `sessions` - Thread management
 - `sop_templates` - SOP definitions
 - `cookbook_domains` - Domain routing
+
+---
+
+## 🎙️ Voice Architecture (Realtime, ported from desk-demo)
+
+Voice is **not** a batch `audio → transcribe → reply` pipeline. It is a realtime conversation loop whose architecture is ported from the production-hardened desk-demo stack and adapted to AML investigation. Full design + code: [main plan M9](./221b-langgraph-implementation-plan.md#m9-voice-integration-realtime-streaming-voice).
+
+### The voice loop
+
+```
+221b-web (Vue 3, :5173)                          221b-ai-agent (:7000)
+MicButton → AudioWorklet (16 kHz PCM16, 20 ms) ──WS /ws/voice──► SessionRuntime
+  binary frames kind=1 (12-byte header <BBHII)                    ├─ TurnPipeline (≤1 active)
+player.js ordered queue ◄── JSON events + binary kind=2 TTS ──────┤   ASR → language/hints/gates
+  Map<turn:index, AudioBuffer>, barge-in drops stale turns        │   → ChatbotGraph (streaming)
+                                                                  └─ SpeechOutput → serial TTS worker
+```
+
+### Key mechanisms (why it feels realtime)
+
+| Mechanism | What it does |
+|---|---|
+| **Binary wire protocol** | 12-byte frame header `(version, kind, flags, turn_no, seq)`; JSON envelope `{type,id,ts,turn_no,payload}`; byte-identical in Python + TS |
+| **Turn state machine** | `idle → listening → transcribing → thinking → speaking → idle`, pushed via `state` events |
+| **Barge-in** | mic press during speech → stop playback → `barge_in{turn_no}` → `task.cancel()` propagates into LLM stream + TTS → `turn_cancelled` |
+| **Sentence-split TTS** | LLM deltas → splitter (sentence #0 cuts at first comma ≥8 chars) → gates → serial TTS worker; `assistant_sentence` JSON always precedes its audio |
+| **Gates** | ABSTAIN template, `[E#]` citation whitelist, write-claim blocking, evasion-advice decline |
+| **Trilingual** | 粵/EN/普 selector + auto mode (reuses last user language; short replies don't flip reply language); case entities become ASR phrase hints |
+| **Filler templates** | pre-synthesized 「我幫你查一查。」 covers the two-LLM-round gap of MCP tool turns |
+| **Observability** | every turn ends with `turn_summary`: `asr_ms`, `llm_ttft_ms`, `tts_first_ms`, `e2e_first_audio_ms`, `client_first_audio_ms` |
+
+### First-audio latency budget (PTT release → first audible sentence)
+
+| | P0 (local Whisper + ElevenLabs) | P1 (streaming ASR) |
+|---|---|---|
+| No tool round | **≤ 4 s** | **≤ 2.5 s** |
+| With MCP tool round | +1.5–2.5 s (covered by filler) | +1.5–2.5 s (covered by filler) |
+
+### 221b-web integration (contract change)
+
+Voice adds the **first browser↔agent channel**: direct WebSocket `VITE_VOICE_WS_BASE` (default `ws://127.0.0.1:7000`), authenticated with the same dev JWT used against Go. All case data still flows through Go HTTP `:8000`. New code: `src/voice/` (capture/player/client/protocol/composable) + `src/components/ai/VoiceConsole.vue` mounted in `AICopilotPanel.vue` (語音 tab), with `[E#]` source chips jumping to `TabEvidence`.
+
+### desk-demo pitfalls explicitly engineered around
+
+1. No per-call TLS handshakes — providers share one injected `httpx.AsyncClient`
+2. No sync calls in the event loop — local Whisper runs in `asyncio.to_thread`
+3. "Auto" language never triggers multi-pass recognition — single pass with `last_user_lang` prior
+4. Fillers on by default for voice sessions — no dead air during tool rounds
+5. Every provider call: timeout + one retry → spoken error template (no silent 20 s hangs)
+6. Streaming-ready provider interface — P1 streaming ASR adds `transcript_partial` without protocol/frontend changes
 
 ---
 
@@ -149,7 +200,7 @@ This implementation plan transforms the 221b-AI-Agent from a 22-line FastAPI ske
 | Graph Generation | 1-2s | GraphGen |
 | Report Generation | 3-5s | ReportGen |
 | Chat Response | 5-8s | Chatbot |
-| Voice Latency | <5s | Voice (STT+LLM+TTS) |
+| Voice First Audio | ≤4s P0 / ≤2.5s P1 (no tool round) | Voice (STT+LLM+TTS) |
 | Cache Hit Rate | >60% | All (after warmup) |
 
 ---
@@ -243,8 +294,8 @@ pytest tests/ -v --cov
    - **Solution**: Scheduled pruning job, importance decay
 
 3. **Voice Latency**
-   - **Risk**: Voice responses take >10s
-   - **Solution**: Use Whisper "base" model, stream TTS, use Haiku LLM
+   - **Risk**: First audio takes >5s
+   - **Solution**: Sentence-split streaming TTS (sentence #0 comma cut), pre-synthesized fillers, fixed-language default, shared HTTP clients, Haiku LLM for voice; `e2e_first_audio_ms` budget asserted in CI
 
 4. **MCP Gateway Failures**
    - **Risk**: Go backend unavailable
@@ -276,14 +327,14 @@ pytest tests/ -v --cov
 - [ ] All 5 graphs compile and execute
 - [ ] /health endpoint returns 200
 - [ ] All MCP tools callable
-- [ ] Voice WebSocket functional
+- [ ] Voice WebSocket functional (hello auth, binary frames, barge-in)
 - [ ] Memory search returns relevant results
 
 ### Performance Metrics
 - [ ] QuickQuery <500ms (p95)
 - [ ] Chatbot <8s (p95)
 - [ ] Cache hit rate >60%
-- [ ] Voice latency <5s
+- [ ] Voice first audio ≤4s P0 (no tool round)
 - [ ] Test coverage >80%
 
 ### Operational Metrics
@@ -327,7 +378,7 @@ pytest tests/ -v --cov
 **Solution**: Increase timeout, check Go backend logs, verify network
 
 **Issue**: "Voice not working"  
-**Solution**: Verify Whisper model downloaded, check ElevenLabs API key
+**Solution**: Verify Whisper model downloaded, check ElevenLabs API key; confirm first WS message is `hello` with valid JWT; check `turn_summary.metrics` to locate the slow stage
 
 **Issue**: "High memory usage"  
 **Solution**: Use Whisper "base" model, reduce Gunicorn workers, prune checkpoints

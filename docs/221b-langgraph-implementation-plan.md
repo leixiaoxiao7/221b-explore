@@ -31,13 +31,14 @@ This document provides a **step-by-step implementation plan** for building the 2
 1. **Foundation First** (M1-M3): Database, MCP client, basic graph
 2. **Core Graphs** (M4-M6): Implement 5 specialized graphs
 3. **Advanced Features** (M7-M8): Memory system, caching, optimization
-4. **Voice Integration** (M9): WebSocket STT/TTS
+4. **Voice Integration** (M9): realtime streaming voice (binary WS protocol, turn runtime, barge-in, sentence-split TTS, 221b-web voice client)
 5. **Production Ready** (M10): Monitoring, deployment, documentation
 
 ### LLM Assignment Strategy
 - **Opus 5.5**: Complex architecture decisions, graph design, state management (M1, M4, M7)
 - **Sonnet 4.0**: Implementation of graphs, nodes, MCP client, testing (M2, M3, M5, M6, M8)
-- **Haiku/Composer**: Utilities, configuration, documentation, simple tests (M9, M10)
+- **Haiku/Composer**: Utilities, configuration, documentation, simple tests (M10)
+- **Opus 5.5 (voice)**: M9 realtime voice pipeline (WebSocket protocol, turn runtime, audio)
 
 ---
 
@@ -58,7 +59,7 @@ This document provides a **step-by-step implementation plan** for building the 2
 │  ├─ POST /query/quick       (QuickQueryGraph)              │
 │  ├─ POST /sop/execute       (SOPExecutionGraph)            │
 │  ├─ POST /memory/search     (Memory Service)               │
-│  └─ WS   /ws/voice-chat     (Voice Integration)            │
+│  └─ WS   /ws/voice          (Realtime Voice, M9)           │
 ├─────────────────────────────────────────────────────────────┤
 │  LangGraph Graphs (5 specialized)                          │
 │  ├─ QuickQueryGraph      (2-3 nodes, no LLM, <500ms)      │
@@ -71,7 +72,8 @@ This document provides a **step-by-step implementation plan** for building the 2
 │  ├─ MCP Client (HTTP → Go Gateway)                         │
 │  ├─ Memory Service (Mem0-inspired, pgvector)              │
 │  ├─ Cache Layer (Redis)                                    │
-│  ├─ Voice Service (Whisper STT + ElevenLabs TTS)          │
+│  ├─ Voice Pipeline (turn runtime, ASR/TTS providers,     │
+│  │   speech output: splitter/gates/speak/lexicon)         │
 │  └─ LLM Provider (Anthropic Claude)                        │
 └─────────────────────────────────────────────────────────────┘
                             ↓ HTTP
@@ -218,7 +220,21 @@ CREATE INDEX idx_domains_embedding ON cookbook_domains USING ivfflat (embedding 
 │   ├── mcp_client.py        # M2
 │   ├── memory_service.py    # M7
 │   ├── cache_service.py     # M8
-│   └── voice_service.py     # M9
+│   └── voice/               # M9 realtime voice package (see M9.3-M9.10)
+│       ├── protocol.py      #   binary frame header + envelope + error codes
+│       ├── providers.py     #   pluggable ASR/TTS (Whisper/ElevenLabs/Mock; Azure P1)
+│       ├── session.py       #   SessionRuntime (recv loop / outbox / current turn)
+│       ├── registry.py      #   session registry (600s resume)
+│       ├── turn.py          #   TurnPipeline (one turn's pipeline)
+│       ├── asr_lang.py      #   ASR language decision (auto = last-turn prior)
+│       ├── language.py      #   reply language detection (yue/en/zh, sticky)
+│       ├── hints.py         #   ASR phrase hints from case entities
+│       ├── splitter.py      #   streaming sentence splitter
+│       ├── gates.py         #   ABSTAIN / citation / write-claim / evasion gates
+│       ├── speak.py         #   read-aloud formats (HK$, dates, accounts, refs)
+│       ├── lexicon.py       #   pronunciation dictionary (full-name aliases)
+│       ├── speech.py        #   SpeechOutput (feed / templates / serial TTS worker)
+│       └── graph_bridge.py  #   graph stream events → voice events
 ├── utils/
 │   ├── __init__.py
 │   ├── prompts.py           # Prompt templates
@@ -279,12 +295,11 @@ pytest-cov==4.1.0
 pytest-mock==3.12.0
 faker==20.1.0
 
-# Voice Integration (M9)
+# Voice Integration (M9) — see M9.1 for P1/P2 optional packages
 openai-whisper==20231117
 elevenlabs==0.2.26
 numpy==1.26.2
 soundfile==0.12.1
-webrtcvad==2.0.10
 websockets==12.0
 ```
 
@@ -3485,13 +3500,71 @@ pytest tests/integration/test_cached_graphs.py -v
 
 ---
 
-## M9: Voice Integration (WebSocket STT/TTS)
+## M9: Voice Integration (Realtime Streaming Voice)
 
-**Objective**: Add voice capabilities with Whisper and ElevenLabs
+**Objective**: Turn voice into a realtime conversation loop — binary PCM frames over WebSocket, a turn-based pipeline with barge-in, sentence-split streaming TTS, ordered browser playback, and per-turn latency observability. The architecture is ported from the production-hardened `desk-demo` voice stack (`/desk-demo/docs/TECH_PLAN.md` §6 voice pipeline / §12 runtime / §13 protocol) and adapted to the 221b AML investigation domain (case entities as ASR hints, evidence citations, MCP tool events, compliance gates).
 
-**Duration**: 3-4 days  
+**Duration**: 4-5 days  
 **Assigned LLM**: **Opus 5.5** (complex WebSocket and audio processing)  
-**Effort Level**: **High**
+**Effort Level**: **High**  
+**Depends on**: M2 (MCP client); a streaming-capable ChatbotGraph (`astream_events` — see M5/M6 graph milestones; the REST `/chat` path stays untouched)
+
+### M9.0: Voice Architecture Overview
+
+#### The voice loop
+
+```
+Browser (221b-web, dev :5173)                     221b-ai-agent (:7000)
+┌─────────────────────────────┐  WS /ws/voice  ┌──────────────────────────────────┐
+│ getUserMedia → AudioWorklet │ ─────────────► │ api/voice.py (dispatch)          │
+│ 16 kHz PCM16, 20 ms frames  │  binary kind=1 │ voice/session.py SessionRuntime  │
+│                             │                │  ├─ receive loop                 │
+│ player.js ordered queue     │ ◄───────────── │  ├─ outbox writer (sole writer)  │
+│ Map<turn:index,AudioBuffer> │  JSON + kind=2 │  └─ TurnPipeline (≤1 active)     │
+└─────────────────────────────┘                │       ├─ ASR provider            │
+         ▲ barge_in cancels current turn       │       ├─ language / hints / gates│
+         ▼                                     │       ├─ ChatbotGraph (streaming)│
+  VoiceConsole.vue (PTT, VAD is P1)            │       └─ SpeechOutput → TTS worker│
+                                               └──────────────┬───────────────────┘
+                                                              ▼ HTTP (delegation token)
+                                                     Go MCP Gateway (:8100)
+```
+
+Contract note: today `221b-web` only talks to Go HTTP `:8000` (REST + SSE). Voice deliberately adds a **second channel** — a direct WebSocket from the browser to `221b-ai-agent :7000` — because binary audio frames and sub-second barge-in do not fit SSE, and proxying audio through Go would add latency with zero benefit. The same dev JWT used against Go is sent in the `hello` event; the agent validates it with the shared dev secret. This is the **only** browser↔agent channel; all case data still flows through Go.
+
+#### Why streaming (lessons ported from desk-demo's measured latency analysis)
+
+`/desk-demo/docs/VOICE_LATENCY_ANALYSIS.md` documents real production pitfalls. Each becomes an explicit design decision here:
+
+| # | desk-demo pitfall (measured) | 221b M9 design decision |
+|---|---|---|
+| 1 | ASR started only after push-to-talk release; whole WAV uploaded, no partials, user stared at "transcribing" | P0 keeps the same batch boundary (local Whisper), but the wire protocol and provider interface are streaming-ready; P1 streaming ASR emits `transcript_partial` **while** recording |
+| 2 | "Auto" language mode cost one extra round trip + 3 concurrent recognitions (rate-limited on free tier) every single turn | Default fixed language from UI selector (粵/EN/普/Auto); `auto` reuses `last_user_lang` and issues **one** recognition; provider capabilities are probed once at startup and cached |
+| 3 | New TCP+TLS handshake per speech call (4 handshakes/turn in auto mode) | Providers receive **one shared `httpx.AsyncClient`** from the factory; LLM client already reused |
+| 4 | A sync embedding call blocked the whole event loop (25–550 ms) | Embeddings only via async client (or `asyncio.to_thread`); **no sync provider call ever runs inside the event loop** |
+| 5 | Tool-using skills = two LLM rounds of dead air, filler defaulted off | `ENABLE_FILLER` defaults **on** for voice sessions; filler/greeting/error templates are pre-synthesized at startup |
+| 6 | First sentence waited for `。！？` before TTS; whole-sentence serial synthesis | Splitter cuts sentence #0 early at a comma after ≥8 chars; one serial TTS worker per turn; intra-sentence chunking is P2 |
+| 7 | No per-stage metrics; a silent 20 s ASR double-timeout gave the user nothing | Every provider call has timeout + one retry mapped to `ProviderError` → spoken error template; every turn ends with `turn_summary` carrying per-stage milliseconds |
+
+#### Turn state machine
+
+`idle → listening → transcribing → thinking → speaking → idle`; a cancellation at any phase returns to `idle`. Phases are pushed to the browser via the `state` event; audio for a cancelled turn is dropped client-side by `turn_no`.
+
+#### First-audio latency budget (PTT release → first audible sentence)
+
+| Stage | P0 target (local Whisper base + ElevenLabs) | P1 target (streaming ASR) |
+|---|---|---|
+| `audio_end` → ASR final | ≤ 2.0 s (3–5 s utterance on CPU) | ≤ 0.8 s (cloud short-audio; desk-demo spike measured ~581 ms for 1 s audio) |
+| Normalize + language decision + gates | < 20 ms | < 20 ms |
+| Graph route + context load (cached) | ≤ 0.3 s | ≤ 0.3 s |
+| LLM time-to-first-token (Haiku for voice) | ≤ 1.0 s | ≤ 1.0 s |
+| Wait for sentence #0 (comma cut ≥8 chars) | ≤ 0.5 s | ≤ 0.5 s |
+| TTS sentence #0 (streaming first chunk) | ≤ 0.6 s | ≤ 0.3 s |
+| Browser decode + play start | ≤ 0.1 s | ≤ 0.1 s |
+| **Total first audio (no tool round)** | **≤ 4.0 s** | **≤ 2.5 s** |
+| MCP tool round adds (covered by filler) | +1.5–2.5 s | +1.5–2.5 s |
+
+Enforcement: `turn_summary.metrics.e2e_first_audio_ms` is asserted in the M9 integration test; regressions fail CI.
 
 ### Tasks
 
@@ -3499,14 +3572,21 @@ pytest tests/integration/test_cached_graphs.py -v
 
 Add to requirements.txt:
 ```txt
-# Voice Integration
-openai-whisper==20231117
-elevenlabs==0.2.26
+# Voice Integration (M9) — P0 default stack
+openai-whisper==20231117        # local batch STT (P0 default ASR)
+elevenlabs==0.2.26              # streaming TTS (P0 default TTS)
 numpy==1.26.2
 soundfile==0.12.1
-webrtcvad==2.0.10
-pydub==0.25.1
+websockets==12.0                # already present from M1
+httpx==0.26.0                   # shared async client injected into providers
+
+# Voice — P1/P2 optional upgrades (install only when enabling)
+# faster-whisper==1.0.3                  # 2-4x faster local STT, same interface
+# azure-cognitiveservices-speech==1.37.0 # streaming ASR/TTS with partial results (P1)
+# webrtcvad==2.0.10                      # server-side VAD for hands-free mode (P1)
 ```
+
+Provider policy: P0 ships Whisper (local, batch, zero marginal cost) + ElevenLabs (streaming). The provider interface in M9.4 is streaming-ready, so swapping in a streaming ASR (Azure Speech / faster-whisper segments) in P1 is a drop-in change that unlocks `transcript_partial` without touching the protocol or the frontend.
 
 #### M9.2: Voice Configuration
 
@@ -3514,407 +3594,582 @@ pydub==0.25.1
 
 ```python
 import os
-from typing import Dict
+from typing import Dict, Literal
+
+Lang = Literal["yue", "en", "zh"]   # Cantonese / English / Mandarin (HK AML context)
+LangMode = Literal["auto", "yue", "en", "zh"]
 
 class VoiceConfig:
-    """Voice integration configuration."""
-    
-    # Whisper STT
-    WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")  # base/small/medium/large
-    WHISPER_LANGUAGE = None  # Auto-detect
-    
-    # ElevenLabs TTS
+    """Voice integration configuration (ported from desk-demo, adapted to 221b)."""
+
+    ENABLE_VOICE: bool = os.getenv("ENABLE_VOICE", "false").lower() == "true"
+
+    # --- Providers (pluggable, see M9.4) ---
+    ASR_PROVIDER: str = os.getenv("ASR_PROVIDER", "whisper")        # whisper | azure (P1)
+    TTS_PROVIDER: str = os.getenv("TTS_PROVIDER", "elevenlabs")     # elevenlabs | azure (P1)
+
+    # Whisper STT (P0, local batch)
+    WHISPER_MODEL: str = os.getenv("WHISPER_MODEL", "base")  # base/small/medium/large
+    WHISPER_DEVICE: str = os.getenv("WHISPER_DEVICE", "cpu")
+    WHISPER_LANGUAGE = None  # None = per-turn language decision (M9.5)
+
+    # ElevenLabs TTS (P0, streaming)
     ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
-    ELEVENLABS_MODEL = "eleven_multilingual_v2"
-    
-    # Voice mapping by language
+    ELEVENLABS_MODEL: str = "eleven_multilingual_v2"
     VOICE_MAPPING: Dict[str, str] = {
-        "zh": "Bella",      # Chinese female voice
-        "en": "Adam",       # English male voice
-        "th": "Freya",      # Thai (or use multilingual)
-        "default": "Adam"
+        "yue": "Bella",     # Cantonese (multilingual model)
+        "zh": "Bella",      # Mandarin
+        "en": "Adam",       # English
+        "default": "Adam",
     }
-    
-    # Audio settings
-    SAMPLE_RATE = 16000
-    CHUNK_SIZE = 1024
-    AUDIO_FORMAT = "wav"
-    
-    # VAD (Voice Activity Detection)
-    VAD_MODE = 3  # Aggressiveness: 0-3 (3 = most aggressive)
-    SILENCE_DURATION_MS = 1000  # 1 second of silence = end of utterance
+
+    # Wire format (must match frontend capture + protocol header)
+    SAMPLE_RATE: int = 16000
+    FRAME_MS: int = 20                     # 320 samples per frame
+    MAX_RECORD_SECONDS: int = 30           # 1500 frames → error AUDIO_TOO_LONG
+    MAX_TEXT_LEN: int = 500                # TEXT_TOO_LONG
+    JSON_MAX_BYTES: int = 16 * 1024        # BAD_EVENT
+    MSG_RATE_PER_SEC: int = 20             # RATE_LIMITED (non-audio messages)
+
+    # Languages
+    LANGS = ("yue", "en", "zh")
+    DEFAULT_ASR_LANG: Lang = "yue"         # prior when no history (HK demo)
+    ASR_HINTS_LIMIT: int = int(os.getenv("ASR_HINTS_LIMIT", "100"))
+    ASR_MIN_CONFIDENCE: float = float(os.getenv("ASR_MIN_CONFIDENCE", "0.45"))
+
+    # Timeouts (seconds) — every provider call: timeout + exactly one retry
+    ASR_TIMEOUT: float = 10.0
+    LLM_FIRST_EVENT_TIMEOUT: float = 8.0   # may retry once if no text yet
+    LLM_ROUND_TIMEOUT: float = 20.0
+    TOOL_TIMEOUT: float = 5.0              # per MCP tool call inside a voice turn
+    TTS_SENTENCE_TIMEOUT: float = 8.0
+    MEMORY_SEARCH_TIMEOUT: float = 1.5     # skip memory on timeout
+    MEMORY_WRITE_TIMEOUT: float = 10.0     # background
+
+    # Session / connection
+    SESSION_RESUME_S: int = 600            # session survives disconnect this long
+    WS_IDLE_TIMEOUT_S: int = 600
+    ACTION_TTL_S: int = 300
+
+    # Feature flags
+    ENABLE_FILLER: bool = os.getenv("ENABLE_FILLER", "true").lower() == "true"
+    ENABLE_BARGE_IN_VAD: bool = os.getenv("ENABLE_BARGE_IN_VAD", "false").lower() == "true"  # P1
+    SAVE_AUDIO: bool = os.getenv("SAVE_AUDIO", "false").lower() == "true"  # eval recordings
+
+    # Security
+    # Dev: same HS256 secret as Go's B221_DEV_LOGIN tokens. Prod: Go-issued
+    # delegation token for this case (M2), validated the same way.
+    VOICE_JWT_SECRET: str = os.getenv("B221_DEV_JWT_SECRET", "dev")
+    ALLOWED_ORIGINS = os.getenv(
+        "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
 
 voice_config = VoiceConfig()
 ```
 
-#### M9.3: Audio Utilities
+#### M9.3: Wire Protocol (ported from desk-demo §13)
 
-**File**: `services/audio_utils.py`
+**File**: `voice/protocol.py`
+
+All control messages are JSON envelopes; all audio is binary frames. Both sides share one header struct — implement it **identically** in Python and TypeScript.
 
 ```python
-import base64
-import io
-import tempfile
-import soundfile as sf
-import numpy as np
-import webrtcvad
-from typing import Optional
-import logging
+import struct, time, uuid
+from typing import Any, Optional
 
-logger = logging.getLogger(__name__)
+# --- Binary frame header: 12 bytes, little-endian ---
+# version: B = 1
+# kind:    B = 1 client mic PCM16 16 kHz | 2 server TTS audio
+# flags:   H bit0 = last audio chunk of the sentence (kind=2)
+# turn_no: I server-assigned turn number
+# seq:     I kind=1 → frame sequence no | kind=2 → sentence index
+HEADER = struct.Struct("<BBHII")
+KIND_MIC, KIND_TTS, FLAG_LAST = 1, 2, 0x1
 
-class AudioProcessor:
-    """Audio processing utilities."""
-    
-    def __init__(self):
-        self.vad = webrtcvad.Vad(mode=3)  # Aggressive VAD
-    
-    def base64_to_audio_file(self, base64_data: str) -> str:
-        """Convert base64 audio to temp file."""
-        audio_bytes = base64.b64decode(base64_data)
-        
-        # Create temporary file
-        temp_file = tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=".wav"
-        )
-        temp_file.write(audio_bytes)
-        temp_file.close()
-        
-        return temp_file.name
-    
-    def audio_file_to_base64(self, file_path: str) -> str:
-        """Convert audio file to base64."""
-        with open(file_path, "rb") as f:
-            audio_bytes = f.read()
-        
-        return base64.b64encode(audio_bytes).decode()
-    
-    def is_speech(self, audio_chunk: bytes, sample_rate: int = 16000) -> bool:
-        """
-        Check if audio chunk contains speech using VAD.
-        
-        Args:
-            audio_chunk: Raw audio bytes (PCM)
-            sample_rate: Sample rate (must be 8000, 16000, 32000, or 48000)
-        
-        Returns:
-            True if speech detected
-        """
-        try:
-            # VAD requires specific frame lengths: 10ms, 20ms, or 30ms
-            # For 16kHz, 20ms = 320 samples = 640 bytes (16-bit)
-            frame_length = 640
-            
-            if len(audio_chunk) < frame_length:
-                return False
-            
-            # Take first frame
-            frame = audio_chunk[:frame_length]
-            
-            return self.vad.is_speech(frame, sample_rate)
-        
-        except Exception as e:
-            logger.error(f"VAD error: {e}")
-            return False
-    
-    def normalize_audio(
-        self,
-        audio_data: np.ndarray,
-        target_sample_rate: int = 16000
-    ) -> np.ndarray:
-        """Normalize audio amplitude and sample rate."""
-        # Normalize amplitude to [-1, 1]
-        max_val = np.max(np.abs(audio_data))
-        if max_val > 0:
-            audio_data = audio_data / max_val
-        
-        return audio_data
+def pack_frame(kind: int, payload: bytes, turn_no: int, seq: int, flags: int = 0) -> bytes:
+    return HEADER.pack(1, kind, flags, turn_no, seq) + payload
 
-audio_processor = AudioProcessor()
+def unpack_frame(data: bytes) -> tuple[int, int, int, int, bytes]:
+    version, kind, flags, turn_no, seq = HEADER.unpack_from(data)
+    if version != 1 or kind not in (KIND_MIC, KIND_TTS):
+        raise ValueError("BAD_FRAME")
+    return kind, flags, turn_no, seq, data[HEADER.size:]
+
+# --- JSON envelope ---
+def envelope(type_: str, payload: dict, turn_no: Optional[int] = None) -> dict:
+    return {
+        "type": type_,
+        "id": uuid.uuid4().hex,
+        "ts": int(time.time() * 1000),   # sender-side ms timestamp; enables
+        "turn_no": turn_no,              # client-side latency measurement
+        "payload": payload,
+    }
 ```
 
-#### M9.4: Voice Service
+**Client → server events** (`type` → `payload`):
 
-**File**: `services/voice_service.py`
+| type | payload | notes |
+|---|---|---|
+| `hello` | `{token, session_id?, lang_mode, client: {ua, sample_rate}}` | must be the first message, else `HELLO_REQUIRED`; `token` = same JWT used against Go |
+| `set_lang_mode` | `{lang_mode}` | 粵/EN/普/Auto selector |
+| `text_input` | `{text}` | typed fallback; ≤500 chars |
+| `audio_start` | `{format: "pcm16", sample_rate: 16000}` | implicitly cancels the current turn (barge-in) |
+| `audio_end` | `{}` | PTT release → start the voice turn |
+| `audio_cancel` | `{}` | drop buffered audio, no turn |
+| `barge_in` | `{turn_no}` | cancel turn `turn_no` explicitly |
+| `playback_done` | `{turn_no, first_audio_ms, interrupted}` | client-measured latency, written to trace |
+| `ping` | `{}` | keepalive → `pong` |
+
+**Server → client events**:
+
+| type | payload | notes |
+|---|---|---|
+| `hello_ack` | `{session_id, restored, server_version, providers: {asr, llm, tts}, langgraph}` | `restored=true` when `session_id` was resumed |
+| `state` | `{phase, lang_mode, reply_lang, case_id}` | `phase`: idle/listening/transcribing/thinking/speaking |
+| `transcript_partial` | `{text}` | **P1** (needs streaming ASR) |
+| `transcript_final` | `{text, lang}` | always before any assistant output |
+| `route_selected` | `{graph, method, score}` | which of the 5 graphs / router method |
+| `assistant_sentence` | `{index, display_text, lang, source_labels}` | sent **before** that sentence's audio |
+| `sources` | `{items: SourceItem[]}` | evidence citations backing the turn |
+| `tool_started` | `{call_id, name}` | MCP tool call (e.g. `trace_funds`) |
+| `tool_finished` | `{call_id, name, ok, error_code?, ms}` | |
+| `action_proposed` / `action_updated` | `{action: ActionView}` | finding/write proposals needing confirm (P1) |
+| `action_result` | `{action_id, version, ok, error_code?}` | after `action_confirm` |
+| `memory_updated` | `{items: MemoryView[]}` | pushes full current list (M7) |
+| `turn_cancelled` | `{turn_no}` | after `barge_in` / implicit cancel |
+| `turn_summary` | `TurnSummary` | end of every turn, incl. cancelled |
+| `error` | `{code, message, retryable, turn_no?}` | see error codes |
+| `pong` | `{}` | |
+
+TTS audio travels as binary `kind=2` frames whose `(turn_no, seq)` pair matches the preceding `assistant_sentence.index`; `flags bit0=1` marks the sentence's last chunk (P0: one frame per sentence, always flagged).
+
+**View models** (`voice/views.py`, mirrored in `src/voice/protocol.js`):
 
 ```python
-import whisper
-from elevenlabs import generate, Voice, VoiceSettings
-from core.voice_config import voice_config
-from services.audio_utils import audio_processor
-import logging
+class SourceItem(BaseModel):           # evidence citation in the UI
+    label: str                          # "[E1]" — stable within the turn
+    evidence_id: str                    # 221b evidence id → jump to TabEvidence
+    title: str
+    snippet: str
+    score: float
 
-logger = logging.getLogger(__name__)
+class TurnSummary(BaseModel):
+    turn_no: int
+    turn_id: str
+    graph: str | None                   # chatbot | quick_query | ...
+    route_method: str | None
+    metrics: dict[str, int | None]      # asr_ms, route_ms, llm_ttft_ms,
+                                        # tts_first_ms, e2e_first_audio_ms,
+                                        # client_first_audio_ms, total_ms
+    tokens: dict[str, int]              # in / out
+    cost_usd_est: float | None
+    flags: list[str]                    # lang_conflict, citation_invalid,
+    error_code: str | None              # blocked_claim, hints_used, filler_used...
+```
 
-class VoiceService:
-    """STT and TTS service."""
-    
-    def __init__(self):
-        # Load Whisper model at initialization
-        logger.info(f"Loading Whisper model: {voice_config.WHISPER_MODEL}")
-        self.whisper_model = whisper.load_model(voice_config.WHISPER_MODEL)
-        logger.info("Whisper model loaded")
-        
-        # ElevenLabs API key
-        self.elevenlabs_api_key = voice_config.ELEVENLABS_API_KEY
-    
-    async def transcribe(self, audio_file_path: str) -> dict:
-        """
-        Transcribe audio to text using Whisper.
-        
-        Returns:
-            {
-                "text": "transcribed text",
-                "language": "zh",
-                "confidence": 0.95
-            }
-        """
-        try:
-            result = self.whisper_model.transcribe(
-                audio_file_path,
-                language=voice_config.WHISPER_LANGUAGE,  # None = auto-detect
-                fp16=False  # Set to True if GPU available
-            )
-            
-            return {
-                "text": result["text"].strip(),
-                "language": result.get("language", "unknown"),
-                "confidence": 0.0  # Whisper doesn't provide confidence score
-            }
-        
-        except Exception as e:
-            logger.error(f"Transcription failed: {e}", exc_info=True)
-            return {
-                "text": "",
-                "language": "unknown",
-                "confidence": 0.0,
-                "error": str(e)
-            }
-    
-    async def synthesize(
-        self,
-        text: str,
-        language: str = "en",
-        stream: bool = False
-    ):
-        """
-        Synthesize text to speech using ElevenLabs.
-        
-        Args:
-            text: Text to synthesize
-            language: Language code (zh/en/th)
-            stream: If True, return generator for streaming
-        
-        Returns:
-            Audio bytes (or generator if stream=True)
-        """
-        try:
-            voice_name = voice_config.VOICE_MAPPING.get(
-                language,
-                voice_config.VOICE_MAPPING["default"]
-            )
-            
-            audio = generate(
-                text=text,
-                voice=voice_name,
-                model=voice_config.ELEVENLABS_MODEL,
-                api_key=self.elevenlabs_api_key,
-                stream=stream
-            )
-            
-            if stream:
-                return audio  # Generator
+**Error codes** (`voice/errors.py`): session/protocol — `BAD_EVENT`, `UNKNOWN_EVENT_TYPE`, `HELLO_REQUIRED`, `UNAUTHENTICATED`, `NOT_RECORDING`, `AUDIO_TOO_LONG`, `TEXT_TOO_LONG`, `RATE_LIMITED`, `INTERNAL`; providers — `ASR_FAILED`, `ASR_EMPTY`, `LLM_TIMEOUT`, `LLM_FAILED`, `TTS_FAILED`; MCP — `MCP_TIMEOUT`, `MCP_FAILED`; domain — `CASE_NOT_FOUND`. Errors spoken to the user (ASR/LLM/TTS failures) are delivered as **pre-synthesized error templates** first, then as an `error` event for the UI.
+
+#### M9.4: Speech Providers (pluggable, streaming-ready)
+
+**File**: `services/voice/providers.py`
+
+Two rules learned from desk-demo: **(1)** providers never create their own HTTP clients — one shared `httpx.AsyncClient` is injected (no per-call TLS handshakes); **(2)** blocking work (local Whisper) runs in `asyncio.to_thread`, never in the event loop.
+
+```python
+from typing import AsyncIterator, Optional, Protocol
+from pydantic import BaseModel
+
+class ASRResult(BaseModel):
+    text: str
+    lang: Optional[str]            # provider-reported language, if any
+    confidence: Optional[float] = None
+
+class AsrLangSpec(BaseModel):      # decided per turn by voice/asr_lang.py
+    mode: Literal["fixed", "auto"]
+    lang: Optional[str] = None
+    candidates: tuple[str, ...] = ()
+    prior: Optional[str] = None    # trace only
+
+class ASRProvider(Protocol):
+    supports_auto_lang: bool
+    async def transcribe(self, wav: bytes, spec: AsrLangSpec,
+                         hints: list[str]) -> ASRResult: ...
+    # P1 streaming: async def transcribe_stream(self, frames, spec, hints,
+    #                     on_partial: Callable[[str], None]) -> ASRResult
+
+class TTSProvider(Protocol):
+    async def synthesize(self, text: str, lang: str) -> bytes: ...
+    # P2: async def synthesize_stream(self, text, lang) -> AsyncIterator[bytes]
+
+class WhisperASR:                  # P0 default: local, batch, zero marginal cost
+    supports_auto_lang = False     # auto handled by asr_lang prior, single pass
+    def __init__(self, model_name: str, device: str):
+        self.model = whisper.load_model(model_name, device=device)  # at startup
+    async def transcribe(self, wav, spec, hints):
+        lang = None if spec.mode == "auto" else WHISPER_LANG_CODES[spec.lang or "zh"]
+        result = await asyncio.to_thread(
+            self.model.transcribe, wav_to_file(wav), language=lang, fp16=False,
+            initial_prompt=" ".join(hints) if hints else None)  # phrase hints
+        return ASRResult(text=result["text"].strip(), lang=result.get("language"))
+
+class ElevenLabsTTS:               # P0 default: streaming API, sentence granularity
+    def __init__(self, api_key: str, model: str, client: httpx.AsyncClient):
+        self._client = client      # shared! never `async with httpx...` per call
+    async def synthesize(self, text, lang) -> bytes:
+        voice = voice_config.VOICE_MAPPING.get(lang, voice_config.VOICE_MAPPING["default"])
+        resp = await self._client.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id(voice)}/stream",
+            headers={"xi-api-key": self._api_key},
+            json={"text": text, "model_id": self._model},
+            timeout=voice_config.TTS_SENTENCE_TIMEOUT)
+        resp.raise_for_status()
+        return resp.content        # P0: whole sentence; P2: aiter_bytes() chunks
+
+class MockASR / MockTTS            # tests: MOCK_ASR_TEXT echo, 200 ms silent WAV
+
+def build_providers(settings, http_client) -> tuple[ASRProvider, TTSProvider]:
+    """Factory. Azure Speech (streaming partials) plugs in here at P1
+    behind the same interface — no protocol or frontend change."""
+```
+
+#### M9.5: Language Decision & ASR Hints
+
+**File**: `voice/asr_lang.py` — pick the recognition language **before** ASR (ported from desk-demo §6.3):
+
+```python
+def choose_asr_lang(lang_mode, lang_pref, last_user_lang, supports_auto) -> AsrLangSpec:
+    if lang_mode != "auto":
+        return AsrLangSpec(mode="fixed", lang=lang_mode)
+    prior = last_user_lang or lang_pref or voice_config.DEFAULT_ASR_LANG
+    if supports_auto:
+        return AsrLangSpec(mode="auto", candidates=("yue", "en", "zh"), prior=prior)
+    return AsrLangSpec(mode="fixed", lang=prior, prior=prior)  # ONE recognition only
+```
+
+**File**: `voice/language.py` — decide the reply language from the transcript itself (ported from desk-demo §6.5):
+
+```python
+YUE_MARKERS = set("嘅咗喺唔冇啲嚟佢哋乜嘢噉喎啱搵睇畀攞嗰嘞咩")
+YUE_WORDS = ("係咪", "點樣", "幾時", "邊個", "邊度", "而家", "聽日", "唔該", "多謝")
+
+def detect_lang(text) -> str | None: ...   # yue markers → yue; simp-only chars → zh;
+                                           # latin words → en; else None
+def decide_langs(lang_mode, asr_reported, text, prev_reply, lang_pref):
+    """Returns (user_lang, reply_lang, conflict). Heuristic beats provider tag
+    (the glyphs are evidence); short replies ("OK", "好") keep prev_reply so
+    the assistant doesn't flip languages mid-conversation."""
+```
+
+**File**: `voice/hints.py` — memory helping recognition: build ASR phrase hints from the **current case** (this is the 221b adaptation of desk-demo's clinic vocabulary):
+
+```python
+def build_hints(case_brief: dict, memory_names: list[str], limit: int) -> list[str]:
+    """Dynamic first: suspect/company/bank names and account numbers from
+    MCP get_case_brief + watchlist names; then static AML vocabulary
+    (「結構化存款」「殼公司」「贸易融资」...). Deduped, capped at provider limit.
+    Provider without hints support: still computed, written to trace
+    (hints_used=false)."""
+```
+
+#### M9.6: Audio Utilities
+
+**File**: `voice/audio_utils.py`
+
+```python
+def frames_to_wav(frames: list[bytes]) -> bytes:
+    """Concatenate 20 ms PCM16 frames → WAV bytes (mono, 16-bit, 16 kHz)
+    via the stdlib `wave` module. Raises AUDIO_TOO_LONG > 30 s (1500 frames)."""
+
+def rms(frame: bytes) -> float: ...            # debug / SAVE_AUDIO metering
+def save_debug_wav(wav: bytes, turn_id): ...   # only when SAVE_AUDIO=true
+```
+
+#### M9.7: Speech Output Pipeline (LLM text → ordered voice)
+
+Ported from desk-demo §6.6. Each LLM text delta flows through five deterministic stages — no stage is allowed to reorder or drop audio silently:
+
+```
+LLM delta → SentenceSplitter → gates.check(sentence)
+              │                          │
+   display_text (citation        spoken_text = lexicon.apply(
+    tags kept for UI chips)        normalize_for_tts(strip_markers(s), lang), lang)
+              │                          │
+              ▼                          ▼
+   JSON assistant_sentence      TTS queue — ONE serial worker per turn
+   {index, display_text,        (order guaranteed; 8 s/sentence, 1 retry;
+    lang, source_labels}         failure → error TTS_FAILED, text still shown)
+                                       │
+                          binary kind=2 frame (turn_no, seq=index,
+                          flags bit0 = last chunk of sentence)
+```
+
+**File**: `voice/splitter.py` — sentence splitting (the first-audio lever):
+
+- End punctuation `。！？!?；;` and newline always cut.
+- Buffer > 40 CJK chars (or 80 latin) → cut early at `，,、`.
+- **Sentence #0 of a turn cuts at the first comma after ≥ 8 chars** (desk-demo's measured first-audio fix).
+- Decimal points and abbreviations (`Dr.`, `a.m.`) never cut.
+- `flush()` at turn end emits the remainder as the final sentence.
+
+**File**: `voice/speak.py` — read-aloud formatting for AML content (display text is never altered; spoken text is derived):
+
+| Input | yue | en | zh |
+|---|---|---|---|
+| `14:30` | 下晝兩點半 | 2:30 pm | 下午两点半 |
+| `2026-12-09` | 12月9號，星期三 | Wednesday 9 December | 12月9日，星期三 |
+| Account `62345678` | 六二三四，五六七八 | six two three four, five six seven eight | 六二三四，五六七八 |
+| Case `B221-000123` | B二二一，零零一二三 | B two two one, zero zero one two three | B二二一，零零一二三 |
+| `HK$350,000` | 港幣三十五萬元 | 350 thousand Hong Kong dollars | 港币三十五万元 |
+| Markdown `* # \`` and URLs | stripped | stripped | stripped |
+
+**File**: `voice/lexicon.py` — pronunciation dictionary keyed by **full names** (never single chars, to avoid homophone damage like 曾經→增經): entries from case entities (suspect names with reading aliases, bank names). `alias` mode (homophone substitution, works with any TTS) is default; `ssml` mode is a P1 provider option. Longest entry wins; applies to spoken text only.
+
+**File**: `voice/gates.py` — checked in order, every sentence:
+
+1. **ABSTAIN** — turn's first sentence starts with `ABSTAIN` → discard all model output, play the graph's `abstain` template (P0 for compliance-sensitive questions outside the case).
+2. **Citation tags** — only `[E#]` labels already emitted in this turn's `sources` survive; unknown tags are stripped and traced `citation_invalid`.
+3. **Write-claim block** — model claiming 「已經幫你提交咗報告 / 已確認 / I've filed the report / 已凍結」 → sentence dropped, traced `blocked_claim`. Write results are **only** spoken by templates after the action actually executes.
+4. **Evasion advice** — patterns like 「規避監管」「避免申報」「avoid detection」「走資」 → sentence dropped and `decline_compliance_advice` template appended at turn end.
+
+**File**: `voice/speech.py` — the `SpeechOutput` interface (ported from desk-demo §12.3):
+
+```python
+class SpeechOutput:
+    def __init__(self, turn, deps, reply_lang): ...   # fallback lang until decide_langs
+    def set_reply_lang(self, lang): ...               # before first synthesis
+    def set_lexicon(self, lex): ...
+    async def feed(self, delta: str): ...             # LLM token deltas
+    async def say_template(self, key, display_vars=None, spoken_vars=None): ...
+    async def finish(self): ...                       # flush splitter, drain TTS queue
+    async def worker(self): ...                       # serial synthesizer:
+        # per sentence: emit assistant_sentence JSON → synthesize (8 s, 1 retry)
+        # → emit binary kind=2 (turn_no, index, LAST) → tts_first_ms recorded once
+```
+
+Templates (greeting, filler `filler_checking` = 「我幫你查一查。」, `asr_empty`, `error_generic`, `decline_compliance_advice`) are **pre-synthesized at startup** into a cache keyed `(provider, voice, spoken_text)` — so fillers and errors cost zero TTS latency during a turn.
+
+#### M9.8: Turn Runtime (ported from desk-demo §12)
+
+**File**: `voice/session.py` — one `SessionRuntime` per WebSocket connection:
+
+| Task | Count | Role |
+|---|---|---|
+| Receive loop | 1 | `ws.receive()` → dispatch table below |
+| Outbox writer | 1 | **only** writer to the socket; JSON and binary frames share one FIFO queue so ordering is absolute |
+| Current turn | ≤ 1 | `TurnPipeline.run()`; new user input cancels it first |
+| TTS worker | 1 per turn | inside the turn's `asyncio.TaskGroup`, cancelled with it |
+| Background | many | memory writes, trace persistence; ≤ 2 s grace on close |
+
+```python
+class SessionRuntime:
+    def __init__(self, ws, session_id, case_id, deps):
+        self.outbox: asyncio.Queue[dict | bytes] = asyncio.Queue()   # sole writer feeds ws
+        self.current_turn: asyncio.Task | None = None
+        self._background: set[asyncio.Task] = set()
+        self.last_user_lang: str | None = None     # feeds next turn's ASR prior
+        self.turn_no = 0
+
+    async def cancel_current_turn(self, reason: str):
+        if self.current_turn and not self.current_turn.done():
+            self.current_turn.cancel()             # CancelledError propagates into
+            await self.emit("turn_cancelled", {"turn_no": self.turn_no})  # LLM stream & TTS
+
+    def spawn_background(self, coro): ...          # done-callback logs, never raises
+    async def close(self): ...                     # cancel turn; wait bg ≤2 s; then cancel
+```
+
+`voice/registry.py`: on disconnect `detach()` (cancel turn, keep the session object for `SESSION_RESUME_S=600` so a refreshed browser resumes with `hello{session_id}` → `hello_ack{restored:true}` without replaying the greeting).
+
+**Client-event dispatch** (each entry validates preconditions, from desk-demo §12.2):
+
+| Event | Precondition | Handling |
+|---|---|---|
+| `hello` | must be first (`HELLO_REQUIRED`); valid JWT (`UNAUTHENTICATED`) | resume or create session → `hello_ack` + `state` (+ greeting system turn if new) |
+| `set_lang_mode` | — | update, echo via `state` |
+| `text_input` | ≤ 500 chars (`TEXT_TOO_LONG`) | cancel current turn → text turn |
+| `audio_start` | — | **cancel current turn (implicit barge-in)** → buffer frames, `state=listening` |
+| binary kind=1 | recording | append; > 30 s → `AUDIO_TOO_LONG`; else `NOT_RECORDING` (once) |
+| `audio_end` | recording | stop buffering → voice turn |
+| `audio_cancel` | — | clear buffer |
+| `barge_in` | — | cancel current turn → `turn_cancelled` |
+| `playback_done` | — | write client metrics into that turn's trace |
+| `ping` | — | `pong` |
+
+Limits: non-audio messages ≤ 20/s (`RATE_LIMITED`); JSON messages ≤ 16 KB (`BAD_EVENT`).
+
+**File**: `voice/turn.py` — one turn's pipeline (ported from desk-demo `runtime/turn.py`, adapted to graphs + MCP):
+
+```python
+async def run(self, inp: TextInput | AudioInput) -> None:
+    turn = self.new_turn(inp)                      # turn_no += 1, create trace
+    try:
+        async with asyncio.TaskGroup() as tg:
+            speech = SpeechOutput(turn, self.deps, fallback_lang=self.fallback_lang())
+            turn.speech = speech
+            tg.create_task(speech.worker())
+            await self.emit_state("transcribing" if inp.is_audio else "thinking")
+            if inp.is_audio:
+                hints = build_hints(self.case_brief, self.memory_names, cfg.ASR_HINTS_LIMIT)
+                spec = choose_asr_lang(self.session.lang_mode, None,
+                                       self.session.last_user_lang, asr.supports_auto_lang)
+                result = await with_retry(asr.transcribe(inp.wav, spec, hints),
+                                          timeout=cfg.ASR_TIMEOUT, retries=1,
+                                          as_="ASR_FAILED")          # TimeoutError → ProviderError
+                await self.emit("transcript_final", {"text": result.text, "lang": result.lang})
+                text = normalize_transcript(result.text)
             else:
-                return audio  # Bytes
-        
-        except Exception as e:
-            logger.error(f"TTS failed: {e}", exc_info=True)
-            return b"" if not stream else iter([])
-
-voice_service = VoiceService()
+                text, result = normalize_transcript(inp.text), None
+            if not text.strip(" 。，,.!?！？"):
+                await speech.say_template("asr_empty"); await speech.finish(); return
+            user_lang, reply_lang, conflict = decide_langs(...)
+            self.session.last_user_lang = user_lang            # next turn's ASR prior
+            turn.speech.set_reply_lang(reply_lang)
+            if hit := compliance_guard.check(text):            # crisis/evasion input gate
+                await speech.say_template(hit.template)
+                await speech.finish(); return
+            await self.emit_state("thinking")
+            final = await run_graph_streaming(initial_state(text, user_lang, reply_lang,
+                                                            result), turn, speech)
+            await speech.finish()
+            turn.final_state = final
+    except* asyncio.CancelledError:
+        turn.cancelled = True
+        raise                                       # barge-in: nothing more is said
+    except* (ProviderError, DomainError) as eg:
+        await self.say_error(eg)                    # spoken error template + error event
+    finally:
+        self.history.commit(turn)
+        if turn.final_state and memory_write_allowed(turn.final_state, turn):
+            self.session.spawn_background(write_memory(...))
+        await self.finish_trace(turn)               # emit turn_summary (always)
+        await self.emit_state("idle")
 ```
 
-#### M9.5: WebSocket Voice Endpoint
+First audio frame queued → `state` flips `thinking → speaking`. Timeouts (all with exactly one retry, then `ProviderError` → spoken template): ASR 10 s; LLM first event 8 s / round 20 s; MCP tool 5 s; TTS 8 s per sentence; memory search 1.5 s (skip).
+
+#### M9.9: WebSocket Endpoint
 
 **File**: `api/voice.py`
 
 ```python
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from services.voice_service import voice_service
-from services.audio_utils import audio_processor
-from graphs.chatbot_graph import chatbot_graph
-import json
-import base64
-import asyncio
-import logging
-import tempfile
-import os
-
-logger = logging.getLogger(__name__)
-router = APIRouter()
-
 @router.websocket("/ws/voice")
-async def voice_chat_websocket(websocket: WebSocket, case_id: str):
-    """
-    WebSocket endpoint for voice chat.
-    
-    Protocol:
-    1. Client sends: {"type": "audio", "audio": "<base64>"}
-    2. Server sends: {"type": "transcription", "text": "..."}
-    3. Server sends: {"type": "thinking"}
-    4. Server sends: {"type": "audio", "audio": "<base64>"}
-    5. Server sends: {"type": "done"}
-    """
-    await websocket.accept()
-    logger.info(f"Voice chat session started for case: {case_id}")
-    
-    audio_buffer = []
-    
+async def voice_ws(websocket: WebSocket, case_id: str):
+    await websocket.accept()                       # after Origin allowlist check
+    session = None
     try:
-        while True:
-            # Receive message from client
-            data = await websocket.receive_json()
-            
-            if data["type"] == "audio":
-                # Accumulate audio chunks
-                audio_buffer.append(data["audio"])
-            
-            elif data["type"] == "end_utterance":
-                # End of utterance - process accumulated audio
-                if not audio_buffer:
-                    continue
-                
-                # Combine audio chunks
-                combined_audio = "".join(audio_buffer)
-                audio_buffer = []
-                
-                # Convert to file
-                audio_file = audio_processor.base64_to_audio_file(combined_audio)
-                
-                try:
-                    # STT: Audio → Text
-                    transcription = await voice_service.transcribe(audio_file)
-                    
-                    if not transcription["text"]:
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": "No speech detected"
-                        })
-                        continue
-                    
-                    # Send transcription back
-                    await websocket.send_json({
-                        "type": "transcription",
-                        "text": transcription["text"],
-                        "language": transcription["language"]
-                    })
-                    
-                    # Thinking indicator
-                    await websocket.send_json({"type": "thinking"})
-                    
-                    # Process with chatbot graph
-                    response_text = ""
-                    detected_language = transcription["language"]
-                    
-                    result = await chatbot_graph.ainvoke({
-                        "query": transcription["text"],
-                        "case_id": case_id,
-                        "thread_id": case_id,
-                        "language": detected_language,
-                        "user_id": "voice_user"
-                    })
-                    
-                    response_text = result.get("final_response", "抱歉,我无法回答这个问题。")
-                    
-                    # TTS: Text → Audio
-                    audio_generator = await voice_service.synthesize(
-                        text=response_text,
-                        language=detected_language,
-                        stream=True
-                    )
-                    
-                    # Stream audio back to client
-                    for audio_chunk in audio_generator:
-                        await websocket.send_json({
-                            "type": "audio",
-                            "audio": base64.b64encode(audio_chunk).decode()
-                        })
-                    
-                    # Done
-                    await websocket.send_json({
-                        "type": "done",
-                        "text": response_text
-                    })
-                
-                finally:
-                    # Clean up temp file
-                    if os.path.exists(audio_file):
-                        os.unlink(audio_file)
-            
-            elif data["type"] == "ping":
-                await websocket.send_json({"type": "pong"})
-    
+        hello = await receive_json(websocket, max_bytes=cfg.JSON_MAX_BYTES)
+        if hello["type"] != "hello":
+            return await send_error(websocket, "HELLO_REQUIRED", retryable=False)
+        claims = jwt.decode(hello["payload"]["token"], cfg.VOICE_JWT_SECRET, ["HS256"])
+        session = await registry.get_or_create(hello["payload"].get("session_id"),
+                                               case_id=case_id, user_id=claims["sub"])
+        runtime = SessionRuntime(websocket, session.id, case_id, deps)
+        writer = asyncio.create_task(outbox_writer(runtime, websocket))  # sole writer
+        await runtime.emit_hello_ack(restored=session.restored)
+        if not session.restored:
+            runtime.start_system_turn(template="greeting")   # pre-synthesized
+        async for msg in iterate(websocket):       # text → JSON dispatch (M9.8 table);
+            if isinstance(msg, bytes):             # bytes → unpack_frame → kind=1 buffer
+                runtime.feed_audio_frame(unpack_frame(msg))
+            else:
+                await runtime.dispatch(msg)        # enforces limits & preconditions
     except WebSocketDisconnect:
-        logger.info(f"Voice chat session ended for case: {case_id}")
-    
-    except Exception as e:
-        logger.error(f"Voice chat error: {e}", exc_info=True)
-        try:
-            await websocket.send_json({
-                "type": "error",
-                "message": str(e)
-            })
-        except:
-            pass
+        pass
+    finally:
+        if session: await registry.detach(session.id)   # cancel turn; keep 600 s
 ```
 
 **Update agent.py**:
+
 ```python
 from api.voice import router as voice_router
-
-app.include_router(voice_router)
+if settings.enable_voice:
+    app.include_router(voice_router)
 ```
+
+#### M9.10: Graph Integration (streaming ChatbotGraph into SpeechOutput)
+
+**File**: `graphs/chatbot_graph.py` (voice entry) + `voice/graph_bridge.py`
+
+Voice turns reuse the M9-Chatbot graph but consume it **as a stream**; the REST `/chat` path is untouched:
+
+```python
+async def run_graph_streaming(state, turn, speech) -> dict:
+    """thread_id == case_id (repo contract). Emits route/tool/sentence events."""
+    async for ev in chatbot_graph.astream_events(state, version="v2",
+                        config={"configurable": {"thread_id": state["case_id"]}}):
+        match ev["event"]:
+            case "on_chat_model_stream":
+                await speech.feed(ev["data"]["chunk"].content)      # token deltas
+            case "on_tool_start":
+                await turn.emit("tool_started", {"call_id": ev["run_id"], "name": ev["name"]})
+                if cfg.ENABLE_FILLER and not turn.filler_played:
+                    await speech.say_template("filler_checking")    # covers 2nd LLM round
+            case "on_tool_end":
+                await turn.emit("tool_finished", {"call_id": ev["run_id"], "name": ev["name"],
+                                                  "ok": True, "ms": ev["data"].get("ms")})
+            case "on_chain_end" if ev["name"] == "route":
+                await turn.emit("route_selected", {"graph": "chatbot",
+                                "method": ev["data"]["output"]["method"],
+                                "score": ev["data"]["output"]["score"]})
+    # after stream: turn.emit("sources", ...) from state["citations"] (EvidenceItem labels [E#])
+```
+
+Fast path: when the router selects `quick_query` (no LLM), the response is a single template sentence — skip filler, synthesize once. MCP tool calls inside the graph use the M2 client with the delegation token carried in `state["delegated_token"]`; per-call timeout 5 s inside voice turns (M9.2) so a slow `trace_funds` can't stall the loop — the graph degrades to "still checking, let me get back to you" instead of silence.
+
+#### M9.11: Frontend — 221b-web Voice Client (Vue 3)
+
+New module `src/voice/` (no new runtime dependency — Web Audio + WebSocket are native):
+
+| File | Role |
+|---|---|
+| `public/pcm-capture-worklet.js` | AudioWorklet: device rate → 16 kHz (integer-factor averaging, linear interp for 44.1 k), Float32→Int16 clamped, posts 320-sample (20 ms) frames |
+| `src/voice/protocol.js` | the **same** 12-byte `<BBHII` header pack/unpack (DataView, little-endian) + envelope helpers — keep byte-identical with `voice/protocol.py` |
+| `src/voice/capture.js` | `getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1}})` → AudioContext → worklet → binary WS frames (kind=1, seq++) |
+| `src/voice/player.js` | ordered playback: `Map<"turn:index", AudioBuffer>`; drops frames with `turn_no < current`; skips a sentence missing > 3 s; measures `first_audio_ms` (from `audio_end` to first audible buffer); sends `playback_done{turn_no, first_audio_ms, interrupted}` |
+| `src/voice/client.js` | WebSocket lifecycle, `hello` with JWT from `session.js`, reconnect → `hello{session_id}` resume |
+| `src/voice/useVoiceSession.js` | composable mirroring the state machine (idle/listening/transcribing/thinking/speaking) + turn log store |
+| `src/components/ai/VoiceConsole.vue` | PTT mic button, 粵/EN/普/Auto selector, live transcript, sentence list with `[E#]` chips (click → `TabEvidence`), barge-in hint, `turn_summary` trace popover |
+
+Integration: mount `VoiceConsole.vue` inside `AICopilotPanel.vue` as a "語音" tab (or a new `TabVoice.vue` in `CaseDetail.vue`). Env: `VITE_VOICE_WS_BASE` default `ws://127.0.0.1:7000`. **Contract change**: this is the first browser↔agent channel; document it in `.cursor/rules/03-contracts.mdc` when landing.
+
+Barge-in (P0 is push-to-talk): user presses mic while assistant speaks → player stops and clears its queue → `barge_in{turn_no}` → `audio_start`. Pending action cards are unaffected. VAD hands-free is **P1** (`ENABLE_BARGE_IN_VAD`): noise floor = RMS of first 500 ms, speech start = 60 ms above floor×3 (with 200 ms pre-roll), barge-in during playback = 200 ms above threshold (higher bar vs. coughs), end of speech = 700 ms silence. Headphones required until echo behaviour is verified.
+
+#### M9.12: Observability & Latency Verification
+
+`turn_summary.metrics` (always emitted, incl. cancelled turns): `asr_ms`, `route_ms`, `llm_ttft_ms` (first round only — later rounds append `llm_ttft_ms_r2`), `tts_first_ms`, `e2e_first_audio_ms` (server: `audio_end`→first kind=2 frame queued), `client_first_audio_ms` (from `playback_done`), `total_ms`. Flags: `lang_conflict`, `hints_used`, `citation_invalid`, `blocked_claim`, `filler_used`, `asr_low_confidence`. Traces are queryable via new lightweight endpoints `GET /api/traces?session_id=` / `GET /api/traces/{turn_id}` (persisted in the background, alongside the M8 metrics infra).
+
+Measure without changing code (ported from desk-demo §6): every envelope carries `ts`; in Chrome DevTools → Network → `/ws/voice` → Messages, subtract timestamps: ASR = `transcript_final.ts − state(transcribing).ts`; first TTS = `state(speaking).ts − assistant_sentence(#0).ts`; server first-audio = `state(speaking).ts − state(transcribing).ts`. Assert `e2e_first_audio_ms ≤ 4000` in the integration test.
 
 ### Testing for M9
 
-**Test File**: `tests/unit/test_voice_service.py`
+**Unit** (`tests/unit/voice/`): frame pack/unpack round-trip incl. `BAD_FRAME`; splitter cases (comma cut ≥8 for sentence #0, no cut on `Dr.` / decimals, flush at end); `speak.py` formats (HK$, account 4-4 grouping, case ref digits, yue/en/zh); gates (ABSTAIN drop, `[E9]` unknown tag stripped + flag, write-claim blocked, evasion pattern → decline template); `detect_lang`/`decide_langs` (yue markers, short-reply stickiness, conflict flag); `choose_asr_lang` (fixed vs auto prior).
+
+**Integration** (`tests/integration/test_voice_ws.py`, MockASR/MockTTS — no real providers):
 
 ```python
-import pytest
-from services.voice_service import VoiceService
-import tempfile
-import numpy as np
-import soundfile as sf
+async def test_voice_turn_over_binary_frames(ws_client):
+    await ws_client.send_json(envelope("hello", {"token": dev_jwt(), "lang_mode": "yue",
+                                                 "client": {"ua": "test", "sample_rate": 16000}}))
+    assert (await recv_until(ws_client, "hello_ack"))["payload"]["restored"] is False
+    await ws_client.send_json(envelope("audio_start", {"format": "pcm16", "sample_rate": 16000}))
+    for i, pcm in enumerate(pcm_frames(seconds=2)):                    # 100 × 20 ms frames
+        await ws_client.send_bytes(pack_frame(KIND_MIC, pcm, turn_no=0, seq=i))
+    await ws_client.send_json(envelope("audio_end", {}))
+    t = await recv_until(ws_client, "transcript_final")                # MockASR echoes MOCK_ASR_TEXT
+    s = await recv_until(ws_client, "assistant_sentence")              # JSON strictly BEFORE audio
+    f = await ws_client.recv_bytes()                                   # kind=2, seq == s.index, LAST
+    kind, flags, turn_no, seq, audio = unpack_frame(f)
+    assert (kind, flags & FLAG_LAST, seq) == (KIND_TTS, 1, s["payload"]["index"])
+    summary = await recv_until(ws_client, "turn_summary")
+    assert summary["payload"]["metrics"]["e2e_first_audio_ms"] is not None
 
-@pytest.mark.asyncio
-async def test_voice_transcription():
-    """Test Whisper transcription."""
-    service = VoiceService()
-    
-    # Create test audio file (silent)
-    audio = np.zeros(16000)  # 1 second of silence
-    temp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    sf.write(temp_file.name, audio, 16000)
-    
-    result = await service.transcribe(temp_file.name)
-    
-    assert "text" in result
-    assert "language" in result
-
-@pytest.mark.asyncio
-async def test_voice_synthesis():
-    """Test ElevenLabs TTS."""
-    service = VoiceService()
-    
-    # Requires ELEVENLABS_API_KEY
-    if not service.elevenlabs_api_key:
-        pytest.skip("ElevenLabs API key not configured")
-    
-    audio_bytes = await service.synthesize("Hello, world", language="en")
-    
-    assert len(audio_bytes) > 0
+async def test_barge_in_cancels_turn(ws_client): ...
+    # start turn → receive assistant_sentence → send barge_in{turn_no} →
+    # expect turn_cancelled; assert NO further kind=2 frames with that turn_no
 ```
+
+Also: `HELLO_REQUIRED` on non-hello first message; `UNAUTHENTICATED` on bad JWT; `AUDIO_TOO_LONG` at 1501 frames; ordering — every `assistant_sentence` precedes its audio; `playback_done` lands in the trace.
 
 ### How to Run M9 Tests
 
@@ -3922,25 +4177,38 @@ async def test_voice_synthesis():
 # Install Whisper model (first time only)
 python -c "import whisper; whisper.load_model('base')"
 
-# Run tests
-pytest tests/unit/test_voice_service.py -v
-pytest tests/integration/test_voice_websocket.py -v
+# Backend: unit + integration (Mock providers, no external services)
+ENABLE_VOICE=true pytest tests/unit/voice/ tests/integration/test_voice_ws.py -v
 
-# Manual WebSocket test
-# Use a WebSocket client (e.g., wscat) to connect:
+# Frontend: protocol + player unit checks, then production build gate
+cd 221b-web && npm run build
+
+# Manual E2E (real providers): start agent + web, open a case → 語音 tab,
+# hold the mic button and ask 「呢單案有幾多個嫌疑戶口？」
+# - watch state chip: listening → transcribing → thinking → speaking
+# - press mic mid-speech → barge-in: playback stops instantly, turn_cancelled
+# - DevTools → Network → /ws/voice → verify binary frames + turn_summary metrics
+# - latency check: state(speaking).ts - state(transcribing).ts ≤ 4000 ms (no tool round)
+
+# Protocol smoke test without a browser:
 # wscat -c "ws://localhost:7000/ws/voice?case_id=test-case"
+# > {"type":"hello","id":"1","ts":0,"turn_no":null,"payload":{"token":"<dev-jwt>","lang_mode":"yue","client":{"ua":"wscat","sample_rate":16000}}}
 ```
 
 ### Acceptance Criteria for M9
 
-- [ ] /ws/voice WebSocket accepts connections
-- [ ] Whisper accurately transcribes audio (>85% accuracy)
-- [ ] ElevenLabs generates natural speech
-- [ ] Language auto-detection works (zh/en/th)
-- [ ] Voice latency <5 seconds (STT + LLM + TTS)
-- [ ] Audio streaming works (chunked TTS)
-- [ ] Error handling for network issues
-- [ ] All M9 tests pass
+- [ ] `/ws/voice` requires `hello` first (`HELLO_REQUIRED`) and a valid JWT (`UNAUTHENTICATED`); Origin allowlist enforced
+- [ ] Binary protocol: PCM16 kind=1 frames buffered (≤30 s, else `AUDIO_TOO_LONG`); TTS kind=2 frames carry `(turn_no, seq=index)` with LAST flag; header layout byte-identical in Python and TypeScript
+- [ ] Ordering: `transcript_final` precedes all assistant output; each `assistant_sentence` JSON precedes its audio; `turn_summary` ends every turn including cancelled ones
+- [ ] State machine observable: `idle → listening → transcribing → thinking → speaking → idle`
+- [ ] Barge-in (PTT during speech): `turn_cancelled` emitted, no further audio frames of the old turn arrive, new turn starts cleanly; pending action cards unaffected
+- [ ] Languages: fixed 粵/EN/普 modes transcribe correctly; `auto` reuses last user language; short replies ("OK"/"好") don't flip reply language; `lang_conflict` traced
+- [ ] Gates: ABSTAIN replaces model output with template; unknown `[E#]` stripped + traced; write-claim sentences blocked (`blocked_claim`); evasion advice declined
+- [ ] Filler plays during MCP tool rounds (`ENABLE_FILLER=true`, pre-synthesized at startup)
+- [ ] Metrics: `asr_ms`, `llm_ttft_ms`, `tts_first_ms`, `e2e_first_audio_ms` present; `playback_done` recorded as `client_first_audio_ms`
+- [ ] Latency: first audio ≤ 4 s P0 (no tool round) on dev hardware; budget asserted in integration test
+- [ ] VoiceConsole works in Chrome: PTT, transcript, `[E#]` source chips jump to evidence, barge-in
+- [ ] All M9 tests pass; `cd 221b-web && npm run build` passes
 
 ---
 
@@ -4308,6 +4576,9 @@ docker exec 221b-redis-prod redis-cli --rdb /data/dump.rdb
 ### Voice Not Working
 - Verify Whisper model downloaded: `docker exec 221b-ai-agent ls ~/.cache/whisper`
 - Check ElevenLabs API key and quota
+- WS connects but no events: first message must be `hello` with a valid JWT (`HELLO_REQUIRED` / `UNAUTHENTICATED`)
+- No audio in browser: check binary frames (kind=2) in DevTools → Network → `/ws/voice`; verify `VITE_VOICE_WS_BASE` and mic permissions
+- Slow first audio: read `turn_summary.metrics` (`asr_ms`, `llm_ttft_ms`, `tts_first_ms`) to find the stage; confirm fillers pre-synthesized and TTS client is the shared `httpx.AsyncClient`
 ```
 
 ### Testing for M10
@@ -4431,7 +4702,7 @@ After full implementation:
 | Response Time (Complex) | 5-8s | /chat |
 | Cache Hit Rate | >60% | Redis metrics |
 | Test Coverage | >80% | pytest-cov |
-| Voice Latency | <5s | STT+LLM+TTS |
+| Voice First Audio | ≤4s P0 / ≤2.5s P1 | turn_summary.e2e_first_audio_ms |
 | Uptime | >99% | Health checks |
 | Memory Usage | <4GB | Docker stats |
 
@@ -4471,7 +4742,7 @@ After full implementation:
 |------|------------|--------|------------|
 | LLM API Rate Limits | Medium | High | Aggressive caching, request queuing |
 | Memory DB Growth | High | Medium | Scheduled pruning, importance decay |
-| Voice Latency | Medium | Medium | Use Whisper "base", stream TTS |
+| Voice Latency | Medium | Medium | Sentence-split streaming TTS, pre-synthesized fillers, fixed-language default, shared HTTP clients, per-turn `e2e_first_audio_ms` budget asserted in CI; streaming ASR upgrade path (P1) |
 | MCP Gateway Downtime | Low | High | Retry logic, circuit breaker |
 | Cost Overruns | Medium | Medium | Monitor token usage, optimize prompts |
 
@@ -4539,41 +4810,48 @@ def test_quick_query_case_brief_integration():
 ```python
 async def test_voice_websocket_conversation():
     """
-    Test full voice conversation flow.
-    
+    Test full voice conversation flow (realtime protocol, M9).
+
     Prerequisites:
-    - Whisper model loaded
-    - ElevenLabs API key configured
-    
+    - ENABLE_VOICE=true, Whisper model loaded (or MockASR)
+    - ElevenLabs API key configured (or MockTTS)
+    - dev JWT from Go /dev/login
+
     Steps:
-    1. Connect to /ws/voice WebSocket
-    2. Send audio message
-    3. Receive transcription
-    4. Receive thinking indicator
-    5. Receive audio response
-    6. Receive done message
-    
+    1. Connect to /ws/voice, send hello (token, lang_mode)
+    2. Send audio_start + binary PCM16 frames (kind=1) + audio_end
+    3. Receive transcript_final
+    4. Receive state thinking, then assistant_sentence JSON
+    5. Receive binary TTS frame (kind=2, seq == sentence index, LAST flag)
+    6. Receive state speaking, then turn_summary with metrics
+
     Expected Result:
-    - Total latency <5s
-    - Transcription accurate
-    - Response audio playable
+    - e2e_first_audio_ms <= 4000 (P0, no tool round)
+    - Transcription accurate; JSON sentence strictly precedes its audio
     """
     async with websockets.connect("ws://localhost:7000/ws/voice?case_id=test") as ws:
-        # Send test audio
-        await ws.send(json.dumps({
-            "type": "audio",
-            "audio": test_audio_base64
-        }))
-        
-        await ws.send(json.dumps({"type": "end_utterance"}))
-        
-        # Receive transcription
-        msg = json.loads(await ws.recv())
-        assert msg["type"] == "transcription"
-        
-        # Receive audio response
-        msg = json.loads(await ws.recv())
-        assert msg["type"] == "audio"
+        await ws.send(json.dumps(envelope("hello", {
+            "token": dev_jwt, "lang_mode": "yue",
+            "client": {"ua": "test", "sample_rate": 16000}})))
+        assert (await recv_until(ws, "hello_ack")) is not None
+
+        await ws.send(json.dumps(envelope("audio_start",
+                                          {"format": "pcm16", "sample_rate": 16000})))
+        for i, pcm in enumerate(pcm16_frames(seconds=2)):   # 100 x 20 ms frames
+            await ws.send(pack_frame(KIND_MIC, pcm, turn_no=0, seq=i))
+        await ws.send(json.dumps(envelope("audio_end", {})))
+
+        t = await recv_until(ws, "transcript_final")
+        assert t["payload"]["text"]
+
+        s = await recv_until(ws, "assistant_sentence")      # JSON first...
+        frame = await recv_bytes(ws)                        # ...then its audio
+        kind, flags, turn_no, seq, audio = unpack_frame(frame)
+        assert (kind, flags & FLAG_LAST, seq) == \
+               (KIND_TTS, 1, s["payload"]["index"])
+
+        summary = await recv_until(ws, "turn_summary")
+        assert summary["payload"]["metrics"]["e2e_first_audio_ms"] <= 4000
 ```
 
 ---
